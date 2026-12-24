@@ -97,6 +97,9 @@ type Window struct {
 	// invMu protects mayInvalidate.
 	invMu         sync.Mutex
 	mayInvalidate bool
+	// invalidateAgain records an Invalidate that arrived while the window was
+	// busy, possibly after the program had drawn the state it was about.
+	invalidateAgain bool
 
 	// coalesced tracks the most recent events waiting to be delivered
 	// to the client.
@@ -303,6 +306,8 @@ func (w *Window) Invalidate() {
 	if w.mayInvalidate {
 		w.mayInvalidate = false
 		w.driver.Invalidate()
+	} else {
+		w.invalidateAgain = true
 	}
 }
 
@@ -620,6 +625,10 @@ func (w *Window) nextEvent() (event.Event, bool) {
 	w.invMu.Lock()
 	defer w.invMu.Unlock()
 	w.mayInvalidate = w.driver != nil
+	if w.invalidateAgain && w.mayInvalidate {
+		w.invalidateAgain, w.mayInvalidate = false, false
+		w.driver.Invalidate()
+	}
 	return nil, false
 }
 
