@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -103,7 +104,19 @@ type wlDisplay struct {
 	readClipClose chan struct{}
 }
 
+// wlDrop is a file drop whose data has been read.
+type wlDrop struct {
+	offer *C.struct_wl_data_offer
+	pos   f32.Point
+	list  []byte
+}
+
 type wlSeat struct {
+	// dnd is the offer being dragged over dndTarget.
+	dnd       *C.struct_wl_data_offer
+	dndTarget *window
+	dndPos    f32.Point
+
 	disp     *wlDisplay
 	seat     *C.struct_wl_seat
 	name     C.uint32_t
@@ -218,6 +231,8 @@ type window struct {
 	inCompositor bool        // window is moving or being resized
 
 	clipReads chan transfer.DataEvent
+	drops     chan wlDrop
+	fileDrop  bool // set by SetFileDropEnabled
 
 	wakeups chan struct{}
 
@@ -367,6 +382,7 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		ppsp:      ppdp,
 		wakeups:   make(chan struct{}, 1),
 		clipReads: make(chan transfer.DataEvent, 1),
+		drops:     make(chan wlDrop, 1),
 	}
 	// Default to server-side decorations.
 	if w.decor != nil {
@@ -487,7 +503,7 @@ func gio_onSeatCapabilities(data unsafe.Pointer, seat *C.struct_wl_seat, caps C.
 // content.
 func (s *wlSeat) flushOffers() {
 	for o := range s.offers {
-		if o == s.clipboard {
+		if o == s.clipboard || o == s.dnd {
 			continue
 		}
 		// We're only interested in clipboard offers.
@@ -768,19 +784,71 @@ func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device
 func gio_onDataDeviceEnter(data unsafe.Pointer, dataDev *C.struct_wl_data_device, serial C.uint32_t, surf *C.struct_wl_surface, x, y C.wl_fixed_t, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	s.dnd, s.dndTarget = id, nil
 	s.flushOffers()
+	if id == nil {
+		return
+	}
+	target, _ := callbackMap.Load(unsafe.Pointer(surf)) // callbackLoad panics on unknown surfaces
+	w, ok := target.(*window)
+	if !ok || !w.fileDrop || !slices.Contains(s.offers[id], uriListMIME) {
+		C.wl_data_offer_accept(id, serial, nil)
+		return
+	}
+	s.dndTarget = w
+	s.dndPos = f32.Pt(fromFixed(x), fromFixed(y)).Mul(float32(w.scale))
+	mime := C.CString(uriListMIME)
+	defer C.free(unsafe.Pointer(mime))
+	C.wl_data_offer_accept(id, serial, mime)
+	C.wl_data_offer_set_actions(id, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
 }
 
 //export gio_onDataDeviceLeave
 func gio_onDataDeviceLeave(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	s.dnd, s.dndTarget = nil, nil
+	s.flushOffers()
 }
 
 //export gio_onDataDeviceMotion
 func gio_onDataDeviceMotion(data unsafe.Pointer, dataDev *C.struct_wl_data_device, t C.uint32_t, x, y C.wl_fixed_t) {
+	s := callbackLoad(data).(*wlSeat)
+	if w := s.dndTarget; w != nil {
+		s.dndPos = f32.Pt(fromFixed(x), fromFixed(y)).Mul(float32(w.scale))
+	}
 }
 
 //export gio_onDataDeviceDrop
 func gio_onDataDeviceDrop(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	offer, w := s.dnd, s.dndTarget
+	if offer == nil || w == nil {
+		return
+	}
+	r, wr, err := os.Pipe()
+	if err != nil {
+		return
+	}
+	mime := C.CString(uriListMIME)
+	defer C.free(unsafe.Pointer(mime))
+	C.wl_data_offer_receive(offer, mime, C.int(wr.Fd()))
+	wr.Close()
+	C.wl_display_flush(w.disp.disp)
+	// The offer now belongs to the transfer; a later leave must not destroy it.
+	s.dnd, s.dndTarget = nil, nil
+	pos := s.dndPos
+	delete(s.offers, offer)
+	// Don't let a slow source block the event loop.
+	go func() {
+		defer r.Close()
+		r.SetReadDeadline(time.Now().Add(10 * time.Second))
+		list, err := io.ReadAll(io.LimitReader(r, maxURIList))
+		if err != nil {
+			list = nil
+		}
+		w.drops <- wlDrop{offer: offer, pos: pos, list: list}
+		w.disp.wakeup()
+	}()
 }
 
 //export gio_onDataDeviceSelection
@@ -1436,6 +1504,13 @@ func (w *window) dispatch() {
 		return
 	}
 	select {
+	case drop := <-w.drops:
+		if len(drop.list) > 0 {
+			C.wl_data_offer_finish(drop.offer)
+			w.ProcessEvent(uriListDrop(drop.pos, drop.list))
+		}
+		callbackDelete(unsafe.Pointer(drop.offer))
+		C.wl_data_offer_destroy(drop.offer)
 	case e := <-w.clipReads:
 		w.disp.readClipClose = nil
 		w.ProcessEvent(e)
@@ -2026,7 +2101,9 @@ func (w *window) surface() (*C.struct_wl_surface, int, int) {
 	return w.surf, sz.X, sz.Y
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
+func (w *window) SetFileDropEnabled(enabled bool) {
+	w.fileDrop = enabled
+}
 
 func (w *window) ShowTextInput(show bool) {
 	w.textInput = show

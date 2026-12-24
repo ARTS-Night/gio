@@ -106,6 +106,7 @@ type x11Window struct {
 	}
 
 	animating bool
+	drop      x11Drop
 
 	pointerBtns pointer.Buttons
 
@@ -333,8 +334,6 @@ func (w *x11Window) SetCursor(cursor pointer.Cursor) {
 	// XDefineCursor will use the default cursor.
 	C.XDefineCursor(w.x, w.xw, c)
 }
-
-func (w *x11Window) SetFileDropEnabled(enabled bool) {}
 
 func (w *x11Window) ShowTextInput(show bool) {}
 
@@ -755,6 +754,10 @@ func (h *x11EventHandler) handleEvents() bool {
 			// redraw will be done by a later expose event
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
+			if cevt.selection == w.drop.selection {
+				w.dropSelection(cevt)
+				break
+			}
 			prop := w.atoms.clipboardContent
 			if cevt.property != prop {
 				break
@@ -851,6 +854,9 @@ func (h *x11EventHandler) handleEvents() bool {
 			}
 		case C.ClientMessage: // extensions
 			cevt := (*C.XClientMessageEvent)(unsafe.Pointer(xev))
+			if w.dropMessage(cevt) {
+				break
+			}
 			switch *(*C.long)(unsafe.Pointer(&cevt.data)) {
 			case C.long(w.atoms.evDelWindow):
 				if w.closing != nil {
@@ -979,6 +985,8 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 
 	// extensions
 	C.XSetWMProtocols(dpy, win, &w.atoms.evDelWindow, 1)
+
+	w.initDrop()
 
 	// IBus IME
 	if strings.Contains(os.Getenv("XMODIFIERS"), "@im=ibus") {

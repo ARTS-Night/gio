@@ -5,9 +5,13 @@
 package app
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"unsafe"
 
+	"gioui.org/f32"
+	"gioui.org/io/input"
 	"gioui.org/io/pointer"
 )
 
@@ -105,4 +109,21 @@ var xCursor = [...]string{
 	pointer.CursorSouthResize:              "bottom_side",
 	pointer.CursorNorthEastSouthWestResize: "fd_double_arrow",
 	pointer.CursorNorthWestSouthEastResize: "bd_double_arrow",
+}
+
+const (
+	uriListMIME = "text/uri-list"
+	// maxURIList bounds what a drag source can make us read.
+	maxURIList = 1 << 20
+)
+
+// uriListDrop wraps a text/uri-list received from a drag source.
+func uriListDrop(pos f32.Point, list []byte) input.DropEvent {
+	return input.DropEvent{
+		Position: pos,
+		Type:     uriListMIME,
+		Open: func() io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(list))
+		},
+	}
 }
