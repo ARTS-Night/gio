@@ -1,3 +1,6 @@
+> **非公式の改造版です。** [Gio](https://gioui.org) に X11 / Wayland のファイルドロップ対応などを加えた個人用のもので、本家とは関係ありません。この版の不具合は本家へ報告しないでください。変更点は [NOTES-ja.md](NOTES-ja.md) にあります。
+> Unofficial personal copy of Gio with file drop support for X11 and Wayland. Not affiliated with the Gio project; please do not report its problems upstream.
+
 # Gio - https://gioui.org
 
 Immediate mode GUI programs in Go for Android, iOS, macOS, Linux,
